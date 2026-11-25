@@ -39,6 +39,7 @@ import '../../state/composer_insert.dart';
 import '../../state/phone_skill_use.dart';
 import '../../state/composer_quote.dart';
 import '../../state/connection_state.dart';
+import '../../state/read_list_identity.dart';
 import '../../state/draft_store.dart';
 import '../../state/drawer_view_state.dart';
 import '../../state/engine_control.dart';
@@ -1746,7 +1747,7 @@ class _ChatScreenState extends ConsumerState<ChatScreen> with WidgetsBindingObse
       streamLost: chat?.streamLost ?? false,
       syncing: chat?.syncing ?? false,
       label: conn?.label ?? l10n.commonThisPhone,
-      connection: chat?.connection,
+      connection: chat?.connection ?? (conn == null ? null : ref.watch(connectionMuxStateProvider(conn.client))),
       running: chat?.running ?? false,
       stopping: chat?.stopping ?? false,
       waiting: approval != null

@@ -106,6 +106,7 @@ class SshHostLink implements HostLink {
   LocalForwarder? _forwarder;
   RemoteDshEndpoint? _endpoint;
   DshClient? _client;
+  int? _clientLocalPort;
   Future<DshClient>? _opening;
   Timer? _keepAlive;
   int _missedPings = 0;
@@ -291,8 +292,13 @@ class SshHostLink implements HostLink {
       _checkOpen();
       final previous = _endpoint;
       _endpoint = endpoint;
-      if (_forwarder == null) {
-        final forwarder = await LocalForwarder.bind(_openChannel);
+      if (_forwarder == null || _forwarder!.isClosed) {
+        _forwarder = null;
+        late final LocalForwarder forwarder;
+        forwarder = await LocalForwarder.bind(
+          _openChannel,
+          onClosed: () => _handleForwarderClosed(forwarder),
+        );
         if (_closed) {
           await forwarder.close();
           throw StateError('link closed');
@@ -327,17 +333,22 @@ class SshHostLink implements HostLink {
 
   Future<DshClient> _ensureClient(RemoteDshEndpoint endpoint, RemoteDshEndpoint? previous) async {
     final existing = _client;
-    final sameServer = previous != null && previous.port == endpoint.port && previous.token == endpoint.token;
+    final localPort = _forwarder!.port;
+    final sameServer =
+        previous != null &&
+        previous.port == endpoint.port &&
+        previous.token == endpoint.token &&
+        _clientLocalPort == localPort;
     if (existing != null && sameServer && !_needsRelogin) {
-      // Same process behind the same port: the cookie still works and the mux
-      // reconnects through the forwarder by itself. Skip its backoff.
+      // Same process behind the same live port: the cookie still works and the
+      // mux reconnects through the forwarder by itself. Skip its backoff.
       existing.mux.reconnect();
       return existing;
     }
     final DshClient client;
     try {
       client = await _connectClient(
-        baseUri: Uri(scheme: 'http', host: '127.0.0.1', port: _forwarder!.port),
+        baseUri: Uri(scheme: 'http', host: '127.0.0.1', port: localPort),
         token: endpoint.token,
         hostHeader: endpoint.authority,
       );
@@ -349,17 +360,29 @@ class SshHostLink implements HostLink {
         retryable: _config.dshMode == SshDshMode.managed && e.statusCode != 401,
       );
     } on DshException catch (e) {
+      final forwarderDead = _forwarder == null || _forwarder!.isClosed;
       throw HostLinkError(
-        HostLinkErrorKind.tunnelFailed, appL10n.remoteErrDshTunnel, detail: '$e',
-        retryable: _config.dshMode == SshDshMode.managed,
+        forwarderDead ? HostLinkErrorKind.unreachable : HostLinkErrorKind.tunnelFailed,
+        appL10n.remoteErrDshTunnel,
+        detail: '$e',
+        retryable: forwarderDead || _config.dshMode == SshDshMode.managed,
       );
     }
     if (_closed) {
       await client.close().catchError((_) {});
       throw StateError('link closed');
     }
+    if (_forwarder == null || _forwarder!.isClosed) {
+      await client.close().catchError((_) {});
+      throw HostLinkError(
+        HostLinkErrorKind.unreachable,
+        appL10n.remoteErrDshTunnel,
+        retryable: true,
+      );
+    }
     _needsRelogin = false;
     _client = client;
+    _clientLocalPort = localPort;
     _watchMux(client);
     if (existing != null) {
       _clients.add(client);
@@ -376,6 +399,21 @@ class SshHostLink implements HostLink {
         _lost(HostLinkError(HostLinkErrorKind.loginFailed, appL10n.remoteErrDshSignInExpired, retryable: true));
       }
     });
+  }
+
+  void _handleForwarderClosed(LocalForwarder dead) {
+    if (!identical(_forwarder, dead)) return;
+    _forwarder = null;
+    if (_status.phase == HostLinkPhase.connected) {
+      _backoff.reset();
+      _lost(
+        HostLinkError(
+          HostLinkErrorKind.unreachable,
+          appL10n.remoteErrDshTunnel,
+          retryable: true,
+        ),
+      );
+    }
   }
 
   /// SSH answers but the mux cannot get through: reconnect if the DSH port
@@ -559,6 +597,9 @@ class SshHostLink implements HostLink {
   /// Kills the current SSH connection as if the network dropped (live tests).
   void debugDropTransport() => _transport?.close();
 
+  /// Drops the local forwarder listener as if iOS reclaimed it while suspended.
+  void debugDropForwarder() => _forwarder?.debugDropListener();
+
   @override
   void kick() {
     if (_closed) return;
@@ -567,8 +608,10 @@ class SshHostLink implements HostLink {
         // Network changed under us: a quick ping tells whether the socket
         // survived; a dead one triggers reconnect without waiting for the
         // regular keepalive.
+        final transport = _transport;
         unawaited(() async {
           final alive = await _ping(const Duration(seconds: 5));
+          if (_closed || !identical(transport, _transport)) return;
           if (!alive) {
             _backoff.reset();
             _lost(
@@ -579,6 +622,11 @@ class SshHostLink implements HostLink {
                 diagnosticCode: HostLinkDiagnosticCode.sshKickProbeFailed,
               ),
             );
+            return;
+          }
+          final client = _client;
+          if (identical(client, _client) && client?.mux.state == DshConnectionState.reconnecting) {
+            client!.mux.reconnect();
           }
         }());
       case HostLinkPhase.reconnecting:
@@ -621,6 +669,7 @@ class SshHostLink implements HostLink {
     _forwarder = null;
     final client = _client;
     _client = null;
+    _clientLocalPort = null;
     if (client != null) await client.close().catchError((_) {});
     await _statuses.close();
     await _clients.close();

@@ -96,6 +96,11 @@ final _readListMuxProvider = StreamProvider.autoDispose.family<_ReadListMux, Dsh
   }),
 );
 
+/// Current [DshMux.state] for [client], updating on every transition without an await gap.
+final connectionMuxStateProvider = Provider.autoDispose.family<DshConnectionState, DshClient>(
+  (ref, client) => ref.watch(_readListMuxProvider(client)).value?.state ?? client.mux.state,
+);
+
 /// A previous connection carried through AsyncLoading is not a live source.
 /// In particular, an unknown SSH selection can fall back to the local engine
 /// in activeConnectionProvider; that fallback never qualifies for this cache.

@@ -9,6 +9,7 @@ import 'package:dsh_app/state/chat_state.dart';
 import 'package:dsh_app/state/composer_quote.dart';
 import 'package:dsh_app/state/connection_state.dart';
 import 'package:dsh_app/state/models_state.dart';
+import 'package:dsh_app/state/read_list_identity.dart';
 import 'package:dsh_app/state/sessions_state.dart';
 import 'package:dsh_app/ui/chat/chat_header.dart';
 import 'package:dsh_app/ui/chat/chat_screen.dart';
@@ -771,6 +772,14 @@ void main() {
       await pumpScreen(tester, harness);
       expect(find.text(transcript.title!), findsOneWidget);
       expect(find.text('echo hi'), findsOneWidget);
+    });
+
+    testWidgets('new chat header reflects mux reconnecting instead of showing ok dot', (tester) async {
+      final harness = ChatHarness(
+        extra: [connectionMuxStateProvider.overrideWith((ref, client) => DshConnectionState.reconnecting)],
+      );
+      await pumpScreen(tester, harness);
+      expect(find.descendant(of: find.byType(ChatHeader), matching: find.text('重新连接中')), findsOneWidget);
     });
   });
 }

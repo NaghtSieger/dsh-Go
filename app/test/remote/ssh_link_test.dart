@@ -478,4 +478,82 @@ void main() {
     expect(key.shortType, 'ED25519');
     expect(server.transports, isEmpty, reason: 'verifier refused, no session');
   });
+
+  test('unexpected LocalForwarder closure rebinds local port and publishes a fresh client', () async {
+    final l = link();
+    final first = await l.open();
+    final firstPort = l.localPort!;
+    final nextClient = l.clients.first;
+
+    l.debugDropForwarder();
+    final updated = await nextClient.timeout(const Duration(seconds: 5));
+
+    expect(identical(updated, first), isFalse);
+    expect(l.localPort, isNot(firstPort));
+    expect(connector.calls.last.baseUri.port, l.localPort);
+    expect(l.status.isConnected, isTrue);
+  });
+
+  test('LocalForwarder invokes onClosed when its server socket closes unexpectedly', () async {
+    final closed = Completer<void>();
+    final forwarder = await LocalForwarder.bind(
+      () async => FakeChannel(echo: true),
+      onClosed: () {
+        if (!closed.isCompleted) closed.complete();
+      },
+    );
+    addTearDown(forwarder.close);
+    expect(forwarder.isClosed, isFalse);
+
+    forwarder.debugDropListener();
+    await closed.future.timeout(const Duration(seconds: 2));
+    expect(forwarder.isClosed, isTrue);
+  });
+
+  test('LocalForwarder closure during connectClient recovers in attachOnly mode', () async {
+    server.remote.pid = 500;
+    final attach = SshHostConfig(
+      id: sampleSsh.id,
+      name: sampleSsh.name,
+      host: sampleSsh.host,
+      user: sampleSsh.user,
+      dshMode: SshDshMode.attachOnly,
+      remotePort: server.remote.port,
+      hostKeyType: sampleSsh.hostKeyType,
+      hostKeyFingerprint: sampleSsh.hostKeyFingerprint,
+    );
+    var attempt = 0;
+    DshClient? droppedClient;
+    late SshHostLink l;
+    l = SshHostLink(
+      config: attach,
+      loadSecrets: () async => const SshSecrets(password: 'pw', attachToken: 'tok-0'),
+      transportFactory: server.connect,
+      connectClient: ({required baseUri, required token, required hostHeader}) async {
+        attempt++;
+        if (attempt == 1) {
+          l.debugDropForwarder();
+          await Future<void>.delayed(const Duration(milliseconds: 10));
+          throw const DshTransportException('tunnel closed mid-connect');
+        }
+        final client = await connector.call(baseUri: baseUri, token: token, hostHeader: hostHeader);
+        if (attempt == 2) {
+          droppedClient = client;
+          l.debugDropForwarder();
+          await Future<void>.delayed(const Duration(milliseconds: 10));
+        }
+        return client;
+      },
+      backoff: quick(),
+      retryFirstOpen: true,
+    );
+    links.add(l);
+
+    final ready = await l.open();
+    expect(attempt, 3);
+    expect(l.status.isConnected, isTrue);
+    expect(l.localPort, isNotNull);
+    expect(identical(ready, droppedClient), isFalse);
+    expect(droppedClient?.mux.state, DshConnectionState.closed);
+  });
 }

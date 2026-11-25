@@ -14,19 +14,39 @@ typedef TunnelOpener = Future<TunnelChannel> Function();
 /// in [TunnelOpener] until the link has reconnected. The local port, and so
 /// the DshClient's base URL, stays the same across reconnects.
 class LocalForwarder {
-  LocalForwarder._(this._server, this._open);
+  LocalForwarder._(this._server, this._open, {this.onClosed});
 
   final ServerSocket _server;
   final TunnelOpener _open;
+  final void Function()? onClosed;
   final Set<_Pair> _pairs = {};
   final Set<Socket> _pending = {};
   bool _closed = false;
 
-  static Future<LocalForwarder> bind(TunnelOpener open) async {
+  bool get isClosed => _closed;
+
+  static Future<LocalForwarder> bind(TunnelOpener open, {void Function()? onClosed}) async {
     final server = await ServerSocket.bind(InternetAddress.loopbackIPv4, 0);
-    final forwarder = LocalForwarder._(server, open);
-    server.listen(forwarder._accept, onError: (_) {});
+    final forwarder = LocalForwarder._(server, open, onClosed: onClosed);
+    server.listen(
+      forwarder._accept,
+      onError: (_, _) => forwarder._handleUnexpectedClose(),
+      onDone: forwarder._handleUnexpectedClose,
+      cancelOnError: true,
+    );
     return forwarder;
+  }
+
+  /// Closes the underlying listening socket without marking a clean shutdown
+  /// (simulates iOS reclaiming the socket while suspended).
+  void debugDropListener() => unawaited(_server.close().catchError((_) => _server));
+
+  void _handleUnexpectedClose() {
+    if (_closed) return;
+    _closed = true;
+    dropConnections();
+    unawaited(_server.close().catchError((_) => _server));
+    onClosed?.call();
   }
 
   int get port => _server.port;

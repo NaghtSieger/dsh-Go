@@ -1,5 +1,6 @@
 import 'dart:async';
 
+import 'package:dsh_app/remote/link_status.dart';
 import 'package:dsh_app/state/connection_state.dart';
 import 'package:dsh_app/state/hosts_state.dart';
 import 'package:dsh_app/state/models_state.dart';
@@ -125,4 +126,136 @@ void main() {
       expect(c.read(readListCacheProvider).current(before, identity, ac), isTrue);
     });
   }
+
+  test('connectionMuxStateProvider tracks real DshMux state transitions without gap', () async {
+    final wire = _MuxCarrier();
+    final client = DshClient.withCarrier(wire);
+    final c = ProviderContainer();
+    addTearDown(() async {
+      c.dispose();
+      await client.close();
+    });
+
+    final seen = <DshConnectionState>[];
+    final sub = c.listen(connectionMuxStateProvider(client), (_, next) {
+      seen.add(next);
+    }, fireImmediately: true);
+    addTearDown(sub.close);
+
+    await client.mux.ready().timeout(const Duration(seconds: 2));
+    await _flush(c);
+    expect(c.read(connectionMuxStateProvider(client)), DshConnectionState.connected);
+
+    wire.links.last.lose('drop');
+    await _flush(c);
+    expect(seen, containsAllInOrder([DshConnectionState.connected, DshConnectionState.reconnecting]));
+
+    client.mux.reconnect();
+    await client.mux.ready().timeout(const Duration(seconds: 2));
+    await _flush(c);
+    expect(c.read(connectionMuxStateProvider(client)), DshConnectionState.connected);
+  });
+
+  test('hostLinkStatusProvider receives immediate transition right after listen without await gap', () async {
+    const host = HostRef.ssh('ssh-sync-gap');
+    final link = _FakeStatusLink();
+    final c = ProviderContainer(
+      overrides: [hostLinkProvider.overrideWith((ref, h) => h == host ? link : null)],
+    );
+    addTearDown(() async {
+      c.dispose();
+      await link.close();
+    });
+
+    final sub = c.listen(hostLinkStatusProvider(host), (_, _) {});
+    addTearDown(sub.close);
+    // Emit immediately with zero await: async* would miss this before yield*.
+    link.emit(const HostLinkStatus(HostLinkPhase.connected));
+    await _flush(c);
+
+    expect(c.read(hostLinkStatusProvider(host)).value?.phase, HostLinkPhase.connected);
+  });
+}
+
+class _FakeStatusLink implements HostLink {
+  final _statuses = StreamController<HostLinkStatus>.broadcast(sync: true);
+  HostLinkStatus _status = const HostLinkStatus(HostLinkPhase.connecting, step: HostLinkStep.connect);
+
+  void emit(HostLinkStatus next) {
+    _status = next;
+    if (!_statuses.isClosed) _statuses.add(next);
+  }
+
+  @override
+  HostLinkStatus get status => _status;
+  @override
+  Stream<HostLinkStatus> get statuses => _statuses.stream;
+  @override
+  DshClient? get currentClient => null;
+  @override
+  Stream<DshClient> get clients => const Stream.empty();
+  @override
+  Future<DshClient> open() => Completer<DshClient>().future;
+  @override
+  void kick() {}
+  @override
+  void retry() {}
+  @override
+  Future<void> close() => _statuses.close();
+}
+
+class _MuxLink extends DshMuxLink {
+  late DshMuxFrameHandler _onFrame;
+  late DshMuxLossHandler _onLost;
+
+  @override
+  void start({required DshMuxFrameHandler onFrame, required DshMuxLossHandler onLost}) {
+    _onFrame = onFrame;
+    _onLost = onLost;
+  }
+
+  @override
+  void open(String streamId, String endpoint, Map<String, Object?> payload) {
+    if (endpoint == r'$events') {
+      scheduleMicrotask(
+        () => _onFrame({
+          'type': 'item',
+          'streamId': streamId,
+          'value': {'type': 'ready', 'clientId': 'mux-state-test'},
+        }),
+      );
+    }
+  }
+
+  void lose(String reason) => _onLost(DshCarrierLostException(reason), null);
+
+  @override
+  void sendItem(String streamId, Object? value) {}
+  @override
+  void endUplink(String streamId) {}
+  @override
+  void cancel(String streamId) {}
+  @override
+  Future<void> close(int code, String reason) async {}
+}
+
+class _MuxCarrier extends DshCarrier {
+  final links = <_MuxLink>[];
+
+  @override
+  String get kind => 'fake-mux-carrier';
+  @override
+  DshTracer? get tracer => null;
+  @override
+  Future<RpcResult> call(String endpoint, Map<String, Object?> args, {Duration? timeout}) async =>
+      const RpcOk(null);
+  @override
+  Future<DshMuxLink> openLink(MuxOptions options) async {
+    final link = _MuxLink();
+    links.add(link);
+    return link;
+  }
+
+  @override
+  Future<void> close() async {}
 }
