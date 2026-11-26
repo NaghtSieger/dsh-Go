@@ -22,6 +22,10 @@ class LocalForwarder {
   final Set<_Pair> _pairs = {};
   final Set<Socket> _pending = {};
   bool _closed = false;
+  bool _debugStalled = false;
+  Future<bool>? _checking;
+  Future<int?>? _probePort;
+  Completer<void>? _probeAccepted;
 
   bool get isClosed => _closed;
 
@@ -41,6 +45,42 @@ class LocalForwarder {
   /// (simulates iOS reclaiming the socket while suspended).
   void debugDropListener() => unawaited(_server.close().catchError((_) => _server));
 
+  /// Drops incoming connections in [_accept] without firing `onDone`/`onError`
+  /// (simulates iOS reclaiming the listener fd silently during suspension).
+  void debugStallAccept() {
+    _debugStalled = true;
+  }
+
+  /// Probes the loopback listener end-to-end without opening an SSH tunnel.
+  /// Marks the forwarder closed if the kernel no longer delivers accepts.
+  Future<bool> checkAlive({Duration timeout = const Duration(milliseconds: 500)}) {
+    if (_closed) return Future.value(false);
+    return _checking ??= _runCheckAlive(timeout).whenComplete(() => _checking = null);
+  }
+
+  Future<bool> _runCheckAlive(Duration timeout) async {
+    if (_closed) return false;
+    final accepted = Completer<void>();
+    _probeAccepted = accepted;
+    Socket? probe;
+    try {
+      final connecting = Socket.connect(InternetAddress.loopbackIPv4, _server.port, timeout: timeout);
+      _probePort = connecting.then<int?>((s) => s.port, onError: (_) => null);
+      probe = await connecting;
+      await accepted.future.timeout(timeout);
+      return !_closed;
+    } catch (_) {
+      _handleUnexpectedClose();
+      return false;
+    } finally {
+      if (identical(_probeAccepted, accepted)) {
+        _probeAccepted = null;
+        _probePort = null;
+      }
+      probe?.destroy();
+    }
+  }
+
   void _handleUnexpectedClose() {
     if (_closed) return;
     _closed = true;
@@ -55,6 +95,27 @@ class LocalForwarder {
   int get activeConnections => _pairs.length;
 
   Future<void> _accept(Socket socket) async {
+    final int remotePort;
+    try {
+      remotePort = socket.remotePort;
+    } catch (_) {
+      socket.destroy();
+      return;
+    }
+    if (_debugStalled) {
+      socket.destroy();
+      return;
+    }
+    if (_probePort case final probePortFuture?) {
+      final probePort = await probePortFuture;
+      if (probePort != null && remotePort == probePort) {
+        if (_probeAccepted != null && !_probeAccepted!.isCompleted) {
+          _probeAccepted!.complete();
+        }
+        socket.destroy();
+        return;
+      }
+    }
     if (_closed) {
       socket.destroy();
       return;

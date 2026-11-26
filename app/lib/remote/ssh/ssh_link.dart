@@ -292,8 +292,11 @@ class SshHostLink implements HostLink {
       _checkOpen();
       final previous = _endpoint;
       _endpoint = endpoint;
-      if (_forwarder == null || _forwarder!.isClosed) {
+      if (_forwarder != null && (_forwarder!.isClosed || !await _forwarder!.checkAlive())) {
         _forwarder = null;
+      }
+      _checkOpen();
+      if (_forwarder == null) {
         late final LocalForwarder forwarder;
         forwarder = await LocalForwarder.bind(
           _openChannel,
@@ -423,6 +426,9 @@ class SshHostLink implements HostLink {
     final transport = _transport;
     final endpoint = _endpoint;
     if (transport == null || endpoint == null || !_status.isConnected) return;
+    final forwarder = _forwarder;
+    if (forwarder != null && !await forwarder.checkAlive()) return;
+    if (_closed || !identical(transport, _transport)) return;
     try {
       // A channel that opens after the timeout is still closed.
       final probe = transport.openTunnel('127.0.0.1', endpoint.port).then((channel) => channel.destroy());
@@ -600,6 +606,9 @@ class SshHostLink implements HostLink {
   /// Drops the local forwarder listener as if iOS reclaimed it while suspended.
   void debugDropForwarder() => _forwarder?.debugDropListener();
 
+  /// Simulates iOS silently reclaiming the listener without `onDone`/`onError`.
+  void debugStallForwarder() => _forwarder?.debugStallAccept();
+
   @override
   void kick() {
     if (_closed) return;
@@ -624,6 +633,9 @@ class SshHostLink implements HostLink {
             );
             return;
           }
+          final forwarder = _forwarder;
+          if (forwarder != null && !await forwarder.checkAlive()) return;
+          if (_closed || !identical(transport, _transport)) return;
           final client = _client;
           if (identical(client, _client) && client?.mux.state == DshConnectionState.reconnecting) {
             client!.mux.reconnect();

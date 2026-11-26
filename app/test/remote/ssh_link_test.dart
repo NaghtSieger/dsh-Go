@@ -556,4 +556,61 @@ void main() {
     expect(identical(ready, droppedClient), isFalse);
     expect(droppedClient?.mux.state, DshConnectionState.closed);
   });
+
+  test('LocalForwarder.checkAlive succeeds without opening tunnel and detects silent stall', () async {
+    var opens = 0;
+    final closed = Completer<void>();
+    final forwarder = await LocalForwarder.bind(
+      () async {
+        opens++;
+        return FakeChannel(echo: true);
+      },
+      onClosed: () {
+        if (!closed.isCompleted) closed.complete();
+      },
+    );
+    addTearDown(forwarder.close);
+
+    expect(await forwarder.checkAlive(timeout: const Duration(milliseconds: 250)), isTrue);
+    expect(opens, 0, reason: 'loopback health probe must not open SSH channels');
+
+    forwarder.debugStallAccept();
+    expect(await forwarder.checkAlive(timeout: const Duration(milliseconds: 120)), isFalse);
+    await closed.future.timeout(const Duration(seconds: 2));
+    expect(forwarder.isClosed, isTrue);
+  });
+
+  test('silent zombie LocalForwarder on SSH drop rebinds local port and publishes fresh client', () async {
+    final l = link();
+    final first = await l.open();
+    final firstPort = l.localPort!;
+    final nextClient = l.clients.first;
+
+    l.debugStallForwarder();
+    server.last.drop();
+    final updated = await nextClient.timeout(const Duration(seconds: 5));
+
+    expect(identical(updated, first), isFalse);
+    expect(l.localPort, isNot(firstPort));
+    expect(connector.calls.last.baseUri.port, l.localPort);
+    expect(l.status.isConnected, isTrue);
+  });
+
+  test('silent zombie LocalForwarder on resume kick triggers reconnect and rebinds', () async {
+    final kicks = StreamController<void>();
+    final l = link(kicks: kicks);
+    final first = await l.open();
+    final firstPort = l.localPort!;
+    final nextClient = l.clients.first;
+
+    l.debugStallForwarder();
+    kicks.add(null);
+    final updated = await nextClient.timeout(const Duration(seconds: 5));
+
+    expect(identical(updated, first), isFalse);
+    expect(l.localPort, isNot(firstPort));
+    expect(connector.calls.last.baseUri.port, l.localPort);
+    expect(l.status.isConnected, isTrue);
+    await kicks.close();
+  });
 }
